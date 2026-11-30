@@ -14,6 +14,123 @@ function makeItem(code, desc, hsn, mrp, qty, group, note = '') {
   return { code, desc, hsn, mrp: +mrp.toFixed(2), qty, total: +(mrp * qty).toFixed(2), group, note, imageUrl: img(code) }
 }
 
+// ─── BOM ORDERING (applied to every config before it leaves the engine) ──────
+// Section A (PLC):
+//   per unit, in order (main unit first, then additional unit):
+//     HMI → power supply (Flexys) → base → logic card (Flexys) → display / adapter plate
+//   then cards (all units merged): DI → DO → DI-DO combo → AI → AO → AI-AO combo → function cards
+//   then expansion modules → cables (ACH-xxx, AC-IOEXP-xxx)
+// Section B (Accessories): SMPS → download cable
+// No master/slave wording anywhere in the BOM.
+const _HMI_CODES     = new Set(HMI_OPTIONS.map(h => h.code))
+const _DISPLAY_CODES = new Set([
+  ...Object.values(DISPLAYS).map(d => d.code),
+  ...Object.values(SLAVE_DISPLAYS).map(d => d.code),
+  ...Object.values(HMI_ADAPTER_PLATES).map(d => d.code),
+])
+const _FLEX_PS    = new Set(Object.values(FLEXYS_SETS).flatMap(s => (s.psOptions || []).map(p => p.code)))
+const _FLEX_LOGIC = new Set(Object.values(FLEXYS_SETS).map(s => s.logicCard?.code).filter(Boolean))
+const _BASE_CODES = new Set([
+  ...Object.keys(BASES),
+  ...Object.values(FLEXYS_SETS).map(s => s.base?.code).filter(Boolean),
+])
+const ROLE_ORDER = { hmi: 0, ps: 1, base: 2, logic: 3, display: 4, other: 5 }
+
+function cardCategory(code) {
+  const c = code.toUpperCase()
+  if (/-SC-(DL|WIFI|PD)\b/.test(c)) return 6               // function cards
+  const di = /-(DI|FI)\d/.test(c), dout = /-(RO|TO)\d/.test(c)
+  const ai = /-(AI|LC)\d/.test(c), ao = /-AO\d/.test(c)
+  if (ai && ao)   return 5                                // AI-AO combo
+  if (di && dout) return 2                                // DI-DO combo
+  if (di && ai)   return 2                                // DI-AI combo — kept with combos
+  if (di)   return 0
+  if (dout) return 1
+  if (ai)   return 3
+  if (ao)   return 4
+  return 6
+}
+
+function classify(item) {
+  const c = item.code
+  if (_HMI_CODES.has(c))      return 'hmi'
+  if (/^RPS/i.test(c) || /^AC-USB-/i.test(c)) return 'B'
+  if (/^ACH-/i.test(c) || /^AC-IOEXP/i.test(c)) return 'cable'
+  if (c === FLEXYS_EXP.code)  return 'exp'
+  if (/-SC-/i.test(c))        return 'card'
+  if (_FLEX_PS.has(c))        return 'ps'
+  if (_FLEX_LOGIC.has(c))     return 'logic'
+  if (_DISPLAY_CODES.has(c))  return 'display'
+  if (_BASE_CODES.has(c))     return 'base'
+  return 'other'
+}
+
+const NO_ROLE_WORDS = /\b(master|slave|main unit)\b/i
+function cleanItem(item, group) {
+  return {
+    ...item,
+    group,
+    desc: item.desc.replace(/\s*\((slave|master)\)/ig, '').trim(),
+    note: item.note && NO_ROLE_WORDS.test(item.note) ? '' : (item.note || ''),
+  }
+}
+
+function mergeByCode(items) {
+  const map = new Map()
+  for (const it of items) {
+    const prev = map.get(it.code)
+    if (!prev) { map.set(it.code, { ...it }); continue }
+    prev.qty  += it.qty
+    prev.total = +(prev.mrp * prev.qty).toFixed(2)
+    if (prev.note !== it.note) prev.note = ''             // merged lines drop per-unit notes
+  }
+  return [...map.values()]
+}
+
+export function orderBOM(cfg) {
+  if (!cfg || !cfg.plcItems) return cfg
+  const all = [...cfg.plcItems, ...(cfg.accItems || [])]
+
+  const units = []           // [{ items: [...] }]
+  const cards = [], exps = [], cables = [], secB = []
+  let unitIdx = -1
+  let pendingHmi = []        // HMI may appear after the base in the source list
+
+  for (const raw of all) {
+    const role = classify(raw)
+    if (role === 'card')  { cards.push(cleanItem(raw, 'PLC')); continue }
+    if (role === 'exp')   { exps.push(cleanItem(raw, 'PLC')); continue }
+    if (role === 'cable') { cables.push(cleanItem(raw, 'PLC')); continue }
+    if (role === 'B')     { secB.push(cleanItem(raw, 'Accessories')); continue }
+    if (role === 'hmi')   { pendingHmi.push(cleanItem(raw, 'PLC')); continue }
+    if (role === 'base') unitIdx++
+    const u = Math.max(0, unitIdx)
+    ;(units[u] ||= { items: [] }).items.push({ ...cleanItem(raw, 'PLC'), _role: role })
+  }
+  // HMI belongs to the main unit
+  if (pendingHmi.length) (units[0] ||= { items: [] }).items.push(...pendingHmi.map(h => ({ ...h, _role: 'hmi' })))
+
+  const unitItems = units.filter(Boolean).flatMap(u =>
+    u.items
+      .map((it, i) => ({ it, i }))
+      .sort((a, b) => (ROLE_ORDER[a.it._role] - ROLE_ORDER[b.it._role]) || a.i - b.i)
+      .map(({ it }) => { const { _role, ...rest } = it; return rest })
+  )
+
+  const sortedCards = mergeByCode(cards)
+    .map((it, i) => ({ it, i }))
+    .sort((a, b) => (cardCategory(a.it.code) - cardCategory(b.it.code)) || a.i - b.i)
+    .map(({ it }) => it)
+
+  const plcItems = [...unitItems, ...sortedCards, ...mergeByCode(exps), ...mergeByCode(cables)]
+  const accItems = mergeByCode(secB).sort((a, b) =>
+    (/^RPS/i.test(a.code) ? 0 : 1) - (/^RPS/i.test(b.code) ? 0 : 1))
+
+  const plcTotal = +plcItems.reduce((s, i) => s + i.total, 0).toFixed(2)
+  const accTotal = +accItems.reduce((s, i) => s + i.total, 0).toFixed(2)
+  return { ...cfg, plcItems, accItems, plcTotal, accTotal, total: +(plcTotal + accTotal).toFixed(2) }
+}
+
 // ─── PIN-SHARING RESOLVER ─────────────────────────────────────────────────────
 // Returns how many on-board DI are available given user's FI and AI-V requests
 function resolveOnboardDI(base, reqFI, reqAIV) {
@@ -436,7 +553,7 @@ function buildFlexysConfig(mainSet, req, selectedPs, hmiOption) {
     addPLC(setDef.base.code,      setDef.base.desc,      setDef.base.hsn,      setDef.base.mrp,      1)
     addPLC(setDef.logicCard.code, setDef.logicCard.desc, setDef.logicCard.hsn, setDef.logicCard.mrp, 1)
   }
-  addPLC(ps.code, ps.desc, ps.hsn, ps.mrp, 1, 'Main unit power supply')
+  addPLC(ps.code, ps.desc, ps.hsn, ps.mrp, 1)
 
   // ── IO cards on main unit ─────────────────────────────────────────────────
   // Fill main unit slots first (up to 4), rest go to slave slots
@@ -478,9 +595,9 @@ function buildFlexysConfig(mainSet, req, selectedPs, hmiOption) {
     : slaveSet.psOptions.find(p => p.ps === '18 to 32 VDC')
 
   if (caseRow.set2Slaves > 0 && slavePs) {
-    addPLC(slaveSet.base.code,      slaveSet.base.desc,      slaveSet.base.hsn,      slaveSet.base.mrp,      caseRow.set2Slaves, 'Slave unit base')
-    addPLC(slaveSet.logicCard.code, slaveSet.logicCard.desc, slaveSet.logicCard.hsn, slaveSet.logicCard.mrp, caseRow.set2Slaves, 'Slave unit logic card')
-    addPLC(slavePs.code,            slavePs.desc,            slavePs.hsn,            slavePs.mrp,            caseRow.set2Slaves, 'Slave unit power supply')
+    addPLC(slaveSet.base.code,      slaveSet.base.desc,      slaveSet.base.hsn,      slaveSet.base.mrp,      caseRow.set2Slaves)
+    addPLC(slaveSet.logicCard.code, slaveSet.logicCard.desc, slaveSet.logicCard.hsn, slaveSet.logicCard.mrp, caseRow.set2Slaves)
+    addPLC(slavePs.code,            slavePs.desc,            slavePs.hsn,            slavePs.mrp,            caseRow.set2Slaves)
   }
 
   // ── HMI ───────────────────────────────────────────────────────────────────
@@ -559,14 +676,19 @@ function complexityScore(cfg) {
 // Picks largest master + smallest slave(s) to cover remaining IO
 
 function buildMiBRXMultiUnit(req, dspPref) {
-  // All master bases sorted by slots descending (prefer largest master)
+  // Power rule: master is 230VAC ONLY if user explicitly chose 230V, else 24VDC.
+  //             Slave is ALWAYS 24VDC.
+  const MASTER_PS = req.ps === '90 to 270 VAC' ? '90 to 270 VAC' : '18 to 32 VDC'
+  const SLAVE_PS  = '18 to 32 VDC'
+
+  // Master bases sorted by slots descending (prefer largest master)
   const masterBases = Object.keys(BASES)
-    .filter(code => BASES[code].master)
+    .filter(code => BASES[code].master && BASES[code].ps === MASTER_PS)
     .sort((a, b) => BASES[b].slots - BASES[a].slots || BASES[a].mrp - BASES[b].mrp)
 
-  // All slave bases sorted by slots ascending — slaves must always be Din Rail
+  // Slave bases sorted by slots ascending — always Din Rail, always 24VDC
   const slaveBases = Object.keys(BASES)
-    .filter(code => BASES[code].slave && BASES[code].mnt === 'Din Rail')
+    .filter(code => BASES[code].slave && BASES[code].mnt === 'Din Rail' && BASES[code].ps === SLAVE_PS)
     .sort((a, b) => BASES[a].slots - BASES[b].slots || BASES[a].mrp - BASES[b].mrp)
 
   const results = []
@@ -574,61 +696,79 @@ function buildMiBRXMultiUnit(req, dspPref) {
   for (const masterCode of masterBases) {
     const master = BASES[masterCode]
 
-    // Check compat for master
-    if (validateCardCompat(masterCode, req) !== null) continue
+    // NOTE: compat is checked on the master's SHARE (below), not the full requirement —
+    // the full req would overflow card limits by definition in a multi-unit case.
 
-    // Build master BOM (handles as much IO as possible)
-    const masterCfg = buildMiBRX(masterCode, req, dspPref, false)
+    // Single-unit check: if master alone fits the full requirement, skip (handled elsewhere)
+    const fullCfg = buildMiBRX(masterCode, req, dspPref, false)
+    if (fullCfg.usedSlots <= master.slots) continue
 
-    // How much IO is still unmet after master?
-    // Master covers its on-board IO + slots worth of cards
-    // Remaining need = what overflows master slots
-    const masterSlotsFull = masterCfg.usedSlots <= master.slots
-    if (masterSlotsFull) continue // single unit works — skip (handled elsewhere)
-
-    // Calculate remaining IO after master is maxed out
+    // On-board IO of the master (after pin-sharing)
     const obDI  = resolveOnboardDI(master, req.fi, req.aiV)
     const obRO  = master.ro
     const obFI  = master.fi
     const obAIV = resolveOnboardAI(master, 'V')
     const obAII = resolveOnboardAI(master, 'I')
+    const obAITC= resolveOnboardAI(master, 'TC')
 
-    // Slots the master can fill
-    const masterAvail = master.slots
-    // We need to know which IO cards fill the master and what's left for slaves
-    // Simplified: calculate remaining after master handles what it can
+    // Special-function cards (DL / WiFi) live on the master — reserve their slots
+    const masterSpecial = (req.dl && !master.rtc ? 1 : 0) + (req.wifi && !master.wifi ? 1 : 0)
+    const masterAvail   = master.slots - masterSpecial
+    if (masterAvail < 0) continue
 
-    const remReq = { ...req }
-    // Subtract on-board first
-    remReq.di    = Math.max(0, (req.di  || 0) - obDI)
-    remReq.ro    = Math.max(0, (req.ro  || 0) - obRO)
-    remReq.fi    = Math.max(0, (req.fi  || 0) - obFI)
-    remReq.aiV   = Math.max(0, (req.aiV || 0) - obAIV)
-    remReq.aiI   = Math.max(0, (req.aiI || 0) - obAII)
-    // Subtract what fits in master slots (6 ch DI cards, 4 ch RO cards etc.)
-    let masterSlotsUsed = 0
-    const subtractCards = (need, ch) => {
-      if (need <= 0 || masterSlotsUsed >= masterAvail) return need
-      const cardsNeeded = Math.ceil(need / ch)
-      const cardsFit    = Math.min(cardsNeeded, masterAvail - masterSlotsUsed)
-      masterSlotsUsed  += cardsFit
-      return Math.max(0, need - cardsFit * ch)
+    // Split the requirement: masterReq = what the master's on-board IO + its slots cover,
+    // remReq = what overflows to the slave. Each channel is counted exactly once.
+    // caps[key] limits how many cards of that type the master may take (per-base compat limits).
+    const SPLIT_ORDER = [
+      ['di', obDI, 6], ['ro', obRO, 4], ['to', 0, 4], ['fi', obFI, 2],
+      ['aiV', obAIV, 2], ['aiI', obAII, 2], ['aiTC', obAITC, 2],
+      ['aiRTD', 0, 2], ['aiPTC', 0, 2], ['aiNTC', 0, 2], ['aiLC', 0, 2],
+      ['aoV', 0, 2], ['aoI', 0, 2],
+    ]
+    const doSplit = (caps) => {
+      const mReq = { ...req }
+      const rReq = { ...req, dl: false, wifi: false, eth: false, hmi: false, hmiOption: null }
+      const cards = {}
+      let used = 0
+      for (const [key, onboard, ch] of SPLIT_ORDER) {
+        const need = req[key] || 0
+        const fromOnboard = Math.min(need, onboard)
+        let left = need - fromOnboard
+        let n = 0
+        if (left > 0 && used < masterAvail) {
+          n = Math.min(Math.ceil(left / ch), masterAvail - used, caps[key] ?? Infinity)
+          used += n
+          left -= Math.min(left, n * ch)
+        }
+        cards[key] = n
+        mReq[key] = need - left
+        rReq[key] = left
+      }
+      return { masterReq: mReq, remReq: rReq, cards }
     }
-    remReq.di    = subtractCards(remReq.di,    6)
-    remReq.ro    = subtractCards(remReq.ro,    4)
-    remReq.to    = subtractCards(remReq.to||0, 4)
-    remReq.fi    = subtractCards(remReq.fi,    2)
-    remReq.aiV   = subtractCards(remReq.aiV,   2)
-    remReq.aiI   = subtractCards(remReq.aiI,   2)
-    remReq.aiTC  = subtractCards(remReq.aiTC||0,2)
-    remReq.aiRTD = subtractCards(remReq.aiRTD||0,2)
-    remReq.aiPTC = subtractCards(remReq.aiPTC||0,2)
-    remReq.aiNTC = subtractCards(remReq.aiNTC||0,2)
-    remReq.aiLC  = subtractCards(remReq.aiLC||0,2)
-    remReq.aoV   = subtractCards(remReq.aoV||0,2)
-    remReq.aoI   = subtractCards(remReq.aoI||0,2)
 
-    const hasRemaining = Object.values(remReq).some(v => v > 0)
+    // Greedy: if master's share breaks a compat limit, drop one card of a type and retry
+    let caps = {}
+    let split = doSplit(caps)
+    for (let guard = 0; guard < 20 && validateCardCompat(masterCode, split.masterReq) !== null; guard++) {
+      const keys = Object.keys(split.cards).filter(k => split.cards[k] > 0)
+      if (keys.length === 0) break
+      // Prefer the decrement that makes it pass; else drop from the type with most cards
+      const fixKey = keys.find(k =>
+        validateCardCompat(masterCode, doSplit({ ...caps, [k]: split.cards[k] - 1 }).masterReq) === null
+      ) || keys.sort((a, b) => split.cards[b] - split.cards[a])[0]
+      caps = { ...caps, [fixKey]: split.cards[fixKey] - 1 }
+      split = doSplit(caps)
+    }
+    if (validateCardCompat(masterCode, split.masterReq) !== null) continue
+    const { masterReq, remReq } = split
+
+    // Build master BOM for ITS SHARE only — must fit its physical slots
+    const masterCfg = buildMiBRX(masterCode, masterReq, dspPref, false)
+    if (masterCfg.usedSlots > master.slots) continue
+
+    const IO_KEYS = ['di','ro','to','fi','aiV','aiI','aiTC','aiRTD','aiPTC','aiNTC','aiLC','aoV','aoI']
+    const hasRemaining = IO_KEYS.some(k => (remReq[k] || 0) > 0)
     if (!hasRemaining) continue // master alone handles it — shouldn't happen here
 
     // Find slave(s) to cover remaining IO
@@ -637,12 +777,8 @@ function buildMiBRXMultiUnit(req, dspPref) {
       if (slaveCode === masterCode) continue
       const slave = BASES[slaveCode]
 
-      // Same PS family preferred
-      const masterPS = master.ps
-      if (!slave.ps.includes(masterPS.includes('VDC') ? 'VDC' : masterPS.includes('VAC') ? 'VAC' : '')) {
-        // Mismatched PS — skip for now (can relax later per BD input)
-        // continue  ← commented out so mixed PS is allowed
-      }
+      // Master must be the higher segment — slave can never be bigger than master
+      if (slave.slots > master.slots) continue
 
       // Check if slave + compat can cover remaining
       const slaveCompat = validateCardCompat(slaveCode, remReq)
@@ -652,6 +788,7 @@ function buildMiBRXMultiUnit(req, dspPref) {
       if (slaveSlotsNeeded <= slave.slots) {
         // One slave is enough — build it
         const slaveCfg = buildMiBRX(slaveCode, remReq, 'Any', false)
+        if (slaveCfg.usedSlots > slave.slots) continue  // actual card count overflows slave
 
         // Build slave display (adapter plate)
         const slaveDsp = SLAVE_DISPLAYS[slave.size]
@@ -660,7 +797,7 @@ function buildMiBRXMultiUnit(req, dspPref) {
         const slavePlcItems = slaveCfg.plcItems.map(item => {
           // Replace display module with adapter plate
           if (slaveDsp && Object.values(DISPLAYS).find(d => d.code === item.code)) {
-            return makeItem(slaveDsp.code, slaveDsp.desc, slaveDsp.hsn, slaveDsp.mrp, 1, 'PLC', 'Slave unit display')
+            return makeItem(slaveDsp.code, slaveDsp.desc, slaveDsp.hsn, slaveDsp.mrp, 1, 'PLC')
           }
           return item
         })
@@ -692,18 +829,17 @@ function buildMiBRXMultiUnit(req, dspPref) {
           plcTotal: +plcTotal.toFixed(2),
           accTotal: +accTotal.toFixed(2),
           total,
-          usedSlots:  masterSlotsUsed + slaveSlotsNeeded,
+          usedSlots:  masterCfg.usedSlots + slaveCfg.usedSlots,
           totalSlots: master.slots + slave.slots,
           unitCount:  2,
-          cardCount:  masterSlotsUsed + slaveSlotsNeeded,
+          cardCount:  masterCfg.usedSlots + slaveCfg.usedSlots,
           warnings:   [
-            `Multi-unit configuration: ${master.size} master + ${slave.size} slave. Direct RS485 wiring required.`,
+            `Two-unit configuration (${master.size} + ${slave.size}). Direct RS485 wiring required.`,
             ...(slaveCfg.warnings || []),
           ],
           pills: [
-            { t: `${master.size} Master`, c: 'blue' },
-            { t: `${slave.size} Slave`,   c: 'amber' },
-            { t: master.ps, c: 'gray' },
+            { t: `${master.size} + ${slave.size}`, c: 'blue' },
+            { t: master.ps === slave.ps ? master.ps : `${master.ps} + ${slave.ps}`, c: 'gray' },
             { t: master.mnt, c: 'gray' },
             { t: '2 Units', c: 'amber' },
           ],
@@ -993,7 +1129,7 @@ export function generateBuckets(req) {
   ranked.forEach((r, i) => { r._quadrantRank = i + 1 })
   pool.forEach(c => { if (!c._quadrantRank) c._quadrantRank = 99 })
   const allSorted = [...pool].sort((a, b) => (a._quadrantRank - b._quadrantRank) || a.total - b.total)
-  return { allCandidates: allSorted, warnings }
+  return { allCandidates: allSorted.map(orderBOM), warnings }
 }
 
 function buildTagline(cfg, tier) {

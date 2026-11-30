@@ -620,10 +620,11 @@ export const FLEXYS_MAX_SLOTS = 14
 // ─── SLAVE DISPLAY (ADAPTER PLATES) ─────────────────────────────────────────
 // Slaves use adapter plates instead of display modules
 export const SLAVE_DISPLAYS = {
-  '2M':    { code:'MIBRX-DSP-2M-0-1-06-A',  mrp:594,  hsn:'85389000', desc:'MiBRX Display 2M – Blind (Slave)' },
-  '4M':    { code:'MIBRX-DSP-4M-0-1-06-A',  mrp:839,  hsn:'85389000', desc:'MiBRX Display 4M – Blind (Slave)' },
-  '6M':    { code:'MIBRX-DSP-AP-6M',         mrp:960,  hsn:'85389000', desc:'MiBRX 6M Adapter Plate (Slave)' },
-  '48x96': { code:'MIBRX-DSP-48-7-2-11-A',  mrp:2250, hsn:'85389000', desc:'MiBRX Display 48×96 (Slave)' },
-  '72x72': { code:'MIBRX-DSP-72-7-2-10-B',  mrp:2016, hsn:'85389000', desc:'MiBRX Display 72×72 (Slave)' },
-  '96x96': { code:'MIBRX-DSP-96-8-2-16-B',  mrp:2589, hsn:'85389000', desc:'MiBRX Display 96×96 (Slave)' },
+  // Rule: slave uses the Blind display; adapter plate only where no Blind exists (6M)
+  '2M':    { code:'MIBRX-DSP-2M-0-1-06-A',  mrp:594,  hsn:'85389000', desc:'MiBRX Display 2M – Blind' },
+  '4M':    { code:'MIBRX-DSP-4M-0-1-06-A',  mrp:839,  hsn:'85389000', desc:'MiBRX Display 4M – Blind' },
+  '6M':    { code:'MIBRX-DSP-AP-6M',         mrp:960,  hsn:'85389000', desc:'MiBRX 6M Adapter Plate' },
+  '48x96': { code:'MIBRX-DSP-48-7-2-11-A',  mrp:2250, hsn:'85389000', desc:'MiBRX Display 48×96' },
+  '72x72': { code:'MIBRX-DSP-72-7-2-10-B',  mrp:2016, hsn:'85389000', desc:'MiBRX Display 72×72' },
+  '96x96': { code:'MIBRX-DSP-96-8-2-16-B',  mrp:2589, hsn:'85389000', desc:'MiBRX Display 96×96' },
 }
