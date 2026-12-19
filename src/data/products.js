@@ -559,7 +559,7 @@ export const FLEXYS_SETS = {
     base:      { code:'FL-RL-BS-6-CE-RoHS',          mrp:3067,  hsn:'85371090', desc:'Flexys Rail – Base Card (4 IO slots)' },
     logicCard: { code:'FL-RL-LG-1-0-1-V2-CE-RoHS',   mrp:11708, hsn:'85371090', desc:'Flexys Rail – Logic Card – RTC, MODBUS' },
     psOptions: [
-      { code:'FL-RL-PS-230V',               mrp:2897,  hsn:'85389000', desc:'Flexys Rail PS – 230VAC, 0 DI', ps:'90 to 270 VAC', di:0 },
+      // Flexys Rail is available with 24VDC PS only (230VAC PS not offered)
       { code:'FL-RL-DI04-PS-24V-CE-RoHS',   mrp:2914,  hsn:'85389000', desc:'Flexys Rail PS – 24VDC, 4 DI',  ps:'18 to 32 VDC',  di:4, smps:'RPS60-24-CE' },
     ],
     ioSlots: 4,

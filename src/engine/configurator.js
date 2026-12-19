@@ -323,43 +323,34 @@ function buildMiBRX(baseCode, req, dspPref, useIsolated = false) {
   let remTO = req.to || 0
   let remAITC = Math.max(0, (req.aiTC || 0) - obAITC)
 
-  // Try each combo card
+  // Combo cards (DI+RO, DI+TO, DI+TC) are used only when they need no more slots
+  // than separate cards, and cost less. Try every combo quantity and keep the best.
+  const pick = defs => (useIsolated && defs.length > 1) ? defs[1] : defs[0]
+  const sepCost = (need, card) => need > 0 ? { slots: Math.ceil(need / card.ch), cost: Math.ceil(need / card.ch) * card.mrp } : { slots: 0, cost: 0 }
+  const rem = { ro: remRO, to: remTO, aiTC: remAITC }
+  const partnerDefs = { ro: IOCARDS.ro, to: IOCARDS.to, aiTC: IOCARDS.aiTC }
   for (const combo of COMBO_CARDS) {
     const p = combo.provides
-    // Check if combo satisfies any outstanding need and is cheaper than separate cards
-    if (p.di && p.ro && remDI > 0 && remRO > 0) {
-      // DI+RO combo
-      const useQty = Math.min(Math.ceil(remDI / p.di), Math.ceil(remRO / p.ro))
-      if (useQty > 0) {
-        // Compare cost vs separate
-        const comboCost = combo.mrp * useQty
-        const diCard = IOCARDS.di[0]; const roCard = IOCARDS.ro[0]
-        const sepCost = (diCard.mrp * Math.ceil(remDI / diCard.ch)) + (roCard.mrp * Math.ceil(remRO / roCard.ch))
-        if (comboCost < sepCost) {
-          addPLC(combo.code, combo.desc, combo.hsn, combo.mrp, useQty, 'Combo card')
-          usedSlots += useQty
-          remDI = Math.max(0, remDI - p.di * useQty)
-          remRO = Math.max(0, remRO - p.ro * useQty)
-        }
-      }
-    } else if (p.di && p.to && remDI > 0 && remTO > 0) {
-      const useQty = Math.min(Math.ceil(remDI / p.di), Math.ceil(remTO / p.to))
-      if (useQty > 0) {
-        addPLC(combo.code, combo.desc, combo.hsn, combo.mrp, useQty, 'Combo card')
-        usedSlots += useQty
-        remDI = Math.max(0, remDI - p.di * useQty)
-        remTO = Math.max(0, remTO - p.to * useQty)
-      }
-    } else if (p.di && p.aiTC && remDI > 0 && remAITC > 0) {
-      const useQty = Math.min(Math.ceil(remDI / p.di), Math.ceil(remAITC / p.aiTC))
-      if (useQty > 0) {
-        addPLC(combo.code, combo.desc, combo.hsn, combo.mrp, useQty, 'Combo card')
-        usedSlots += useQty
-        remDI = Math.max(0, remDI - p.di * useQty)
-        remAITC = Math.max(0, remAITC - p.aiTC * useQty)
-      }
+    const other = ['ro', 'to', 'aiTC'].find(k => p[k])
+    if (!p.di || !other || remDI <= 0 || rem[other] <= 0) continue
+    const diCard = pick(IOCARDS.di), oCard = pick(partnerDefs[other])
+    const maxQ = Math.max(Math.ceil(remDI / p.di), Math.ceil(rem[other] / p[other]))
+    let best = null
+    for (let q = 0; q <= maxQ; q++) {
+      const a = sepCost(Math.max(0, remDI - p.di * q), diCard)
+      const b = sepCost(Math.max(0, rem[other] - p[other] * q), oCard)
+      const slots = q + a.slots + b.slots
+      const cost  = q * combo.mrp + a.cost + b.cost
+      if (!best || slots < best.slots || (slots === best.slots && cost < best.cost)) best = { q, slots, cost }
+    }
+    if (best.q > 0) {
+      addPLC(combo.code, combo.desc, combo.hsn, combo.mrp, best.q, 'Combo card')
+      usedSlots += best.q
+      remDI = Math.max(0, remDI - p.di * best.q)
+      rem[other] = Math.max(0, rem[other] - p[other] * best.q)
     }
   }
+  remRO = rem.ro; remTO = rem.to; remAITC = rem.aiTC
 
   // ── Standard IO cards for remaining needs ────────────────────────────────
   const assignCards = (remaining, cardDefs, note = '') => {
@@ -569,8 +560,21 @@ function buildFlexysConfig(mainSet, req, selectedPs, hmiOption) {
     addPLC(card.code, card.desc, card.hsn, card.mrp, qty, label)
   }
 
+  // DI: pick the cheapest DI14/DI10 mix that uses the fewest slots
   const extraDI = Math.max(0, (req.di || 0) - psDI)
-  addIOCards(extraDI,        FLEXYS_IOCARDS.di,   `${psDI} DI from PS card · ${extraDI} via IO cards`)
+  if (extraDI > 0) {
+    const [di14, di10] = FLEXYS_IOCARDS.di
+    const k = Math.ceil(extraDI / di14.ch)
+    let best = null
+    for (let a = 0; a <= k; a++) {
+      if (a * di14.ch + (k - a) * di10.ch < extraDI) continue
+      const cost = a * di14.mrp + (k - a) * di10.mrp
+      if (!best || cost < best.cost) best = { a, b: k - a, cost }
+    }
+    const diNote = `${psDI} DI from PS card · ${extraDI} via IO cards`
+    if (best.a) addPLC(di14.code, di14.desc, di14.hsn, di14.mrp, best.a, diNote)
+    if (best.b) addPLC(di10.code, di10.desc, di10.hsn, di10.mrp, best.b, best.a ? '' : diNote)
+  }
   addIOCards(req.ro  || 0,   FLEXYS_IOCARDS.ro,   '')
   addIOCards(req.to  || 0,   FLEXYS_IOCARDS.to,   '')
   addIOCards(req.aiV || 0,   FLEXYS_IOCARDS.aiV,  '')
@@ -590,9 +594,8 @@ function buildFlexysConfig(mainSet, req, selectedPs, hmiOption) {
 
   // ── Set 2 slave units ─────────────────────────────────────────────────────
   const slaveSet = FLEXYS_SETS.set2
-  const slavePs  = selectedPs === '90 to 270 VAC'
-    ? slaveSet.psOptions.find(p => p.ps === '90 to 270 VAC')
-    : slaveSet.psOptions.find(p => p.ps === '18 to 32 VDC')
+  // Additional units are always 24VDC (Flexys Rail has 24VDC PS only)
+  const slavePs  = slaveSet.psOptions.find(p => p.ps === '18 to 32 VDC')
 
   if (caseRow.set2Slaves > 0 && slavePs) {
     addPLC(slaveSet.base.code,      slaveSet.base.desc,      slaveSet.base.hsn,      slaveSet.base.mrp,      caseRow.set2Slaves)
@@ -618,7 +621,7 @@ function buildFlexysConfig(mainSet, req, selectedPs, hmiOption) {
   }
 
   // SMPS for each Set-2 slave unit (separate PLC, needs its own 24VDC supply)
-  if (caseRow.set2Slaves > 0 && ps.smps) {
+  if (caseRow.set2Slaves > 0 && slavePs?.smps) {
     addACC(ACC.smps.code, ACC.smps.desc, ACC.smps.hsn, ACC.smps.mrp, caseRow.set2Slaves, '')
   }
 
@@ -716,63 +719,9 @@ function buildMiBRXMultiUnit(req, dspPref) {
     const masterAvail   = master.slots - masterSpecial
     if (masterAvail < 0) continue
 
-    // Split the requirement: masterReq = what the master's on-board IO + its slots cover,
-    // remReq = what overflows to the slave. Each channel is counted exactly once.
-    // caps[key] limits how many cards of that type the master may take (per-base compat limits).
-    const SPLIT_ORDER = [
-      ['di', obDI, 6], ['ro', obRO, 4], ['to', 0, 4], ['fi', obFI, 2],
-      ['aiV', obAIV, 2], ['aiI', obAII, 2], ['aiTC', obAITC, 2],
-      ['aiRTD', 0, 2], ['aiPTC', 0, 2], ['aiNTC', 0, 2], ['aiLC', 0, 2],
-      ['aoV', 0, 2], ['aoI', 0, 2],
-    ]
-    const doSplit = (caps) => {
-      const mReq = { ...req }
-      const rReq = { ...req, dl: false, wifi: false, eth: false, hmi: false, hmiOption: null }
-      const cards = {}
-      let used = 0
-      for (const [key, onboard, ch] of SPLIT_ORDER) {
-        const need = req[key] || 0
-        const fromOnboard = Math.min(need, onboard)
-        let left = need - fromOnboard
-        let n = 0
-        if (left > 0 && used < masterAvail) {
-          n = Math.min(Math.ceil(left / ch), masterAvail - used, caps[key] ?? Infinity)
-          used += n
-          left -= Math.min(left, n * ch)
-        }
-        cards[key] = n
-        mReq[key] = need - left
-        rReq[key] = left
-      }
-      return { masterReq: mReq, remReq: rReq, cards }
-    }
-
-    // Greedy: if master's share breaks a compat limit, drop one card of a type and retry
-    let caps = {}
-    let split = doSplit(caps)
-    for (let guard = 0; guard < 20 && validateCardCompat(masterCode, split.masterReq) !== null; guard++) {
-      const keys = Object.keys(split.cards).filter(k => split.cards[k] > 0)
-      if (keys.length === 0) break
-      // Prefer the decrement that makes it pass; else drop from the type with most cards
-      const fixKey = keys.find(k =>
-        validateCardCompat(masterCode, doSplit({ ...caps, [k]: split.cards[k] - 1 }).masterReq) === null
-      ) || keys.sort((a, b) => split.cards[b] - split.cards[a])[0]
-      caps = { ...caps, [fixKey]: split.cards[fixKey] - 1 }
-      split = doSplit(caps)
-    }
-    if (validateCardCompat(masterCode, split.masterReq) !== null) continue
-    const { masterReq, remReq } = split
-
-    // Build master BOM for ITS SHARE only — must fit its physical slots
-    const masterCfg = buildMiBRX(masterCode, masterReq, dspPref, false)
-    if (masterCfg.usedSlots > master.slots) continue
-
     const IO_KEYS = ['di','ro','to','fi','aiV','aiI','aiTC','aiRTD','aiPTC','aiNTC','aiLC','aoV','aoI']
-    const hasRemaining = IO_KEYS.some(k => (remReq[k] || 0) > 0)
-    if (!hasRemaining) continue // master alone handles it — shouldn't happen here
 
-    // Find slave(s) to cover remaining IO
-    // Try single slave first, then two slaves
+    // Find the slave to cover the rest
     for (const slaveCode of slaveBases) {
       if (slaveCode === masterCode) continue
       const slave = BASES[slaveCode]
@@ -780,12 +729,64 @@ function buildMiBRXMultiUnit(req, dspPref) {
       // Master must be the higher segment — slave can never be bigger than master
       if (slave.slots > master.slots) continue
 
-      // Check if slave + compat can cover remaining
-      const slaveCompat = validateCardCompat(slaveCode, remReq)
-      if (slaveCompat !== null) continue
+      // Split the requirement between the two units. Order per IO type:
+      //   1. master on-board IO  2. slave on-board IO (DI / RO)  3. master cards  4. slave cards
+      // so built-in IO on BOTH units is used before any card is added.
+      // caps[key] limits how many cards of that type the master may take (per-base compat limits).
+      const sObDI = resolveOnboardDI(slave, 0, 0), sObRO = slave.ro || 0
+      const SPLIT_ORDER = [
+        ['di', obDI, sObDI, 6], ['ro', obRO, sObRO, 4], ['to', 0, 0, 4], ['fi', obFI, 0, 2],
+        ['aiV', obAIV, 0, 2], ['aiI', obAII, 0, 2], ['aiTC', obAITC, 0, 2],
+        ['aiRTD', 0, 0, 2], ['aiPTC', 0, 0, 2], ['aiNTC', 0, 0, 2], ['aiLC', 0, 0, 2],
+        ['aoV', 0, 0, 2], ['aoI', 0, 0, 2],
+      ]
+      const doSplit = (caps) => {
+        const mReq = { ...req }
+        const rReq = { ...req, dl: false, wifi: false, eth: false, hmi: false, hmiOption: null }
+        const cards = {}
+        let used = 0
+        for (const [key, mOb, sOb, ch] of SPLIT_ORDER) {
+          const need = req[key] || 0
+          const fromM = Math.min(need, mOb)
+          const fromS = Math.min(need - fromM, sOb)
+          let left = need - fromM - fromS
+          let n = 0
+          if (left > 0 && used < masterAvail) {
+            n = Math.min(Math.ceil(left / ch), masterAvail - used, caps[key] ?? Infinity)
+            used += n
+            left -= Math.min(left, n * ch)
+          }
+          cards[key] = n
+          mReq[key] = need - fromS - left
+          rReq[key] = fromS + left
+        }
+        return { masterReq: mReq, remReq: rReq, cards }
+      }
 
-      const slaveSlotsNeeded = slotsNeeded(slaveCode, remReq)
-      if (slaveSlotsNeeded <= slave.slots) {
+      // Greedy: if master's share breaks a compat limit, drop one card of a type and retry
+      let caps = {}
+      let split = doSplit(caps)
+      for (let guard = 0; guard < 20 && validateCardCompat(masterCode, split.masterReq) !== null; guard++) {
+        const keys = Object.keys(split.cards).filter(k => split.cards[k] > 0)
+        if (keys.length === 0) break
+        const fixKey = keys.find(k =>
+          validateCardCompat(masterCode, doSplit({ ...caps, [k]: split.cards[k] - 1 }).masterReq) === null
+        ) || keys.sort((a, b) => split.cards[b] - split.cards[a])[0]
+        caps = { ...caps, [fixKey]: split.cards[fixKey] - 1 }
+        split = doSplit(caps)
+      }
+      if (validateCardCompat(masterCode, split.masterReq) !== null) continue
+      const { masterReq, remReq } = split
+      if (!IO_KEYS.some(k => (remReq[k] || 0) > 0)) continue
+
+      // Build master BOM for ITS SHARE only — must fit its physical slots
+      const masterCfg = buildMiBRX(masterCode, masterReq, dspPref, false)
+      if (masterCfg.usedSlots > master.slots) continue
+
+      // Check if slave + compat can cover remaining
+      if (validateCardCompat(slaveCode, remReq) !== null) continue
+
+      if (slotsNeeded(slaveCode, remReq) <= slave.slots) {
         // One slave is enough — build it
         const slaveCfg = buildMiBRX(slaveCode, remReq, 'Any', false)
         if (slaveCfg.usedSlots > slave.slots) continue  // actual card count overflows slave
@@ -900,6 +901,7 @@ export function generateBuckets(req) {
   for (const baseCode of validBases) {
     const b   = BASES[baseCode]
     const cfg = buildMiBRX(baseCode, req, dspPref, false)
+    if (cfg.usedSlots > b.slots) continue   // real card count must fit the base
     candidates.push({
       family: 'MiBRX', code: baseCode, mnt: b.mnt, ps: b.ps,
       ...cfg,
@@ -915,7 +917,7 @@ export function generateBuckets(req) {
     // Also try isolated card variant for same base if total > threshold
     if (cfg.total > 15000) {
       const cfgIso = buildMiBRX(baseCode, req, dspPref, true)
-      candidates.push({
+      if (cfgIso.usedSlots <= b.slots) candidates.push({
         family: 'MiBRX', code: baseCode + '-ISO', mnt: b.mnt, ps: b.ps,
         ...cfgIso,
         pills: [
@@ -941,7 +943,7 @@ export function generateBuckets(req) {
       // Try both power supply options if user hasn't specified
       const psOptions = fc.psLabel && fc.psLabel !== 'Any'
         ? [fc.psLabel]
-        : ['90 to 270 VAC', '18 to 32 VDC']
+        : ['18 to 32 VDC', '90 to 270 VAC']   // default 24VDC; 230VAC only if user picks it
 
       for (const psOpt of psOptions) {
         const cfg = buildFlexysConfig(fc.mainSet, req, psOpt, null)
@@ -997,7 +999,7 @@ export function generateBuckets(req) {
     for (const baseCode of hmiBaseCodes) {
       const b = BASES[baseCode]
       const cfg = buildMiBRXWithHMI(baseCode, req, dspPref, hmiOpt)
-      if (!cfg) continue
+      if (!cfg || cfg.usedSlots > b.slots) continue
       candidates.push({
         family: `MiBRX + HMI`,
         code:   `${baseCode}-HMI-${hmiOpt.code}`,
